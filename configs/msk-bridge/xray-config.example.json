@@ -1,0 +1,271 @@
+{
+  "log": {
+    "access": "none",
+    "loglevel": "warning"
+  },
+  "dns": {
+    "servers": [
+      "77.88.8.8",
+      "1.1.1.1"
+    ],
+    "queryStrategy": "UseIPv4"
+  },
+  "inbounds": [
+    {
+      "tag": "msk-vision",
+      "listen": "127.0.0.1",
+      "port": 10443,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "${MSK_UUID_IPHONE}",
+            "flow": "xtls-rprx-vision",
+            "email": "iphone"
+          },
+          {
+            "id": "${MSK_UUID_MAC}",
+            "flow": "xtls-rprx-vision",
+            "email": "mac"
+          }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "show": false,
+          "dest": "ya.ru:443",
+          "xver": 0,
+          "serverNames": [
+            "ya.ru"
+          ],
+          "privateKey": "${MSK_REALITY_PRIVATE_KEY}",
+          "minClientVer": "1.8.0",
+          "shortIds": [
+            "${MSK_SHORT_ID_IPHONE}",
+            "${MSK_SHORT_ID_MAC}"
+          ]
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
+        "routeOnly": true
+      }
+    },
+    {
+      "tag": "msk-xhttp",
+      "listen": "${MSK_PUBLIC_IP}",
+      "port": 8443,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "${MSK_UUID_IPHONE}",
+            "email": "iphone"
+          },
+          {
+            "id": "${MSK_UUID_MAC}",
+            "email": "mac"
+          }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "reality",
+        "realitySettings": {
+          "show": false,
+          "dest": "max.ru:443",
+          "xver": 0,
+          "serverNames": [
+            "max.ru"
+          ],
+          "privateKey": "${MSK_REALITY_PRIVATE_KEY}",
+          "minClientVer": "1.8.0",
+          "shortIds": [
+            "${MSK_SHORT_ID_IPHONE}",
+            "${MSK_SHORT_ID_MAC}"
+          ]
+        },
+        "xhttpSettings": {
+          "path": "${MSK_XHTTP_REALITY_PATH}",
+          "mode": "auto"
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
+        "routeOnly": true
+      }
+    },
+    {
+      "tag": "local-hy2-socks",
+      "listen": "127.0.0.1",
+      "port": 10808,
+      "protocol": "socks",
+      "settings": {
+        "auth": "password",
+        "accounts": [
+          {
+            "user": "hy2-local",
+            "pass": "${MSK_SOCKS5_PASSWORD}"
+          }
+        ],
+        "udp": true,
+        "ip": "127.0.0.1"
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
+        "routeOnly": true
+      }
+    },
+    {
+      "tag": "msk-tls",
+      "listen": "${MSK_PUBLIC_IP}",
+      "port": 2053,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "${MSK_UUID_IPHONE}",
+            "email": "iphone"
+          },
+          {
+            "id": "${MSK_UUID_MAC}",
+            "email": "mac"
+          }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "tls",
+        "tlsSettings": {
+          "minVersion": "1.2",
+          "rejectUnknownSni": true,
+          "alpn": [
+            "h2"
+          ],
+          "certificates": [
+            {
+              "certificateFile": "/usr/local/etc/xray/tls/fullchain.pem",
+              "keyFile": "/usr/local/etc/xray/tls/privkey.pem"
+            }
+          ]
+        },
+        "xhttpSettings": {
+          "path": "${MSK_XHTTP_TLS_PATH}",
+          "mode": "auto"
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
+        "routeOnly": true
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "ams3-upstream",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "${AMS3_PUBLIC_IP}",
+            "port": 2053,
+            "users": [
+              {
+                "id": "${AMS3_UPSTREAM_UUID}",
+                "encryption": "none"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "${AMS3_DOMAIN}",
+          "alpn": [
+            "h2"
+          ],
+          "fingerprint": "ios"
+        },
+        "xhttpSettings": {
+          "path": "${AMS3_XHTTP_PATH}",
+          "mode": "auto"
+        },
+        "sockopt": {
+          "domainStrategy": "UseIPv4"
+        }
+      }
+    },
+    {
+      "tag": "block",
+      "protocol": "blackhole",
+      "settings": {}
+    }
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      {
+        "type": "field",
+        "protocol": [
+          "bittorrent"
+        ],
+        "outboundTag": "block"
+      },
+      {
+        "type": "field",
+        "ip": [
+          "0.0.0.0/8",
+          "10.0.0.0/8",
+          "100.64.0.0/10",
+          "127.0.0.0/8",
+          "169.254.0.0/16",
+          "172.16.0.0/12",
+          "192.0.0.0/24",
+          "192.0.2.0/24",
+          "192.168.0.0/16",
+          "198.18.0.0/15",
+          "198.51.100.0/24",
+          "203.0.113.0/24",
+          "224.0.0.0/4",
+          "240.0.0.0/4",
+          "${MSK_PUBLIC_IP}/32",
+          "::/0"
+        ],
+        "outboundTag": "block"
+      },
+      {
+        "type": "field",
+        "network": "tcp",
+        "port": "25",
+        "outboundTag": "block"
+      }
+    ]
+  }
+}

@@ -1,0 +1,57 @@
+listen: ${MSK_PUBLIC_IP}:25443
+
+tls:
+  cert: /etc/hysteria/tls/fullchain.pem
+  key: /etc/hysteria/tls/privkey.pem
+
+obfs:
+  type: salamander
+  salamander:
+    password: "${MSK_HY2_SALAMANDER_PASSWORD}"
+
+auth:
+  type: userpass
+  userpass:
+    iphone: "${MSK_HY2_PASS_IPHONE}"
+    mac: "${MSK_HY2_PASS_MAC}"
+
+ignoreClientBandwidth: false
+bandwidth:
+  up: 300 mbps
+  down: 300 mbps
+
+masquerade:
+  type: string
+  string:
+    content: "<!doctype html><html><head><title>404 Not Found</title></head><body><h1>404 Not Found</h1></body></html>"
+    headers:
+      content-type: "text/html; charset=utf-8"
+    statusCode: 404
+
+outbounds:
+  - name: xray_ams3
+    type: socks5
+    socks5:
+      addr: 127.0.0.1:10808
+      username: "hy2-local"
+      password: "${MSK_SOCKS5_PASSWORD}"
+
+acl:
+  inline:
+    - reject(0.0.0.0/8)
+    - reject(10.0.0.0/8)
+    - reject(100.64.0.0/10)
+    - reject(127.0.0.0/8)
+    - reject(169.254.0.0/16)
+    - reject(172.16.0.0/12)
+    - reject(192.0.0.0/24)
+    - reject(192.0.2.0/24)
+    - reject(192.168.0.0/16)
+    - reject(198.18.0.0/15)
+    - reject(198.51.100.0/24)
+    - reject(203.0.113.0/24)
+    - reject(224.0.0.0/4)
+    - reject(240.0.0.0/4)
+    - reject(${MSK_PUBLIC_IP}/32)
+    - reject(all, tcp/25)
+    - xray_ams3(all)

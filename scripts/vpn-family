@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+"""
+Family VPN subscription & user manager for MSK bridge (Xray + Hysteria2 + Nginx).
+
+Commands:
+  vpn-family sync              Import existing iphone/mac users & rebuild all subscriptions
+  vpn-family add <name>        Create a new family user, reload Xray/Hysteria2, print URL
+  vpn-family revoke <name>     Revoke user from Xray/Hysteria2 and delete subscription
+  vpn-family list              List active users (without secrets)
+  vpn-family show <name>       Print subscription URL and QR code for a user
+"""
+
+import base64
+import datetime
+import grp
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import urllib.parse
+import uuid
+
+XRAY_CFG = "/usr/local/etc/xray/config.json"
+HY_CFG = "/etc/hysteria/config.yaml"
+SUB_DIR = "/var/lib/vpn-sub"
+SUBS_DIR = os.path.join(SUB_DIR, "subs")
+PAGES_DIR = os.path.join(SUB_DIR, "pages")
+USERS_DB = "/root/vpn-clients/users.json"
+ENV_FILE = "/etc/vpn-family.env"
+
+
+def load_env():
+    env = {
+        "MSK_DOMAIN": "",
+        "MSK_IP": "",
+        "HY2_PORT": "25443",
+        "TLS_PORT": "2053",
+        "XHTTP_PORT": "8443",
+    }
+    if os.path.exists(ENV_FILE):
+        for line in open(ENV_FILE):
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            env[k.strip()] = v.strip().strip('"').strip("'")
+    if not env["MSK_DOMAIN"] or not env["MSK_IP"]:
+        raise RuntimeError(f"Set MSK_DOMAIN and MSK_IP in {ENV_FILE}")
+    return env
+
+
+def run(cmd, check=True, input_bytes=None):
+    return subprocess.run(cmd, check=check, input=input_bytes, capture_output=True)
+
+
+def load_db():
+    if os.path.exists(USERS_DB):
+        return json.load(open(USERS_DB))
+    return {"users": {}}
+
+
+def save_db(db):
+    os.makedirs(os.path.dirname(USERS_DB), mode=0o700, exist_ok=True)
+    tmp = USERS_DB + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(db, f, indent=2, ensure_ascii=False)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, USERS_DB)
+
+
+def extract_server_params(env):
+    xcfg = json.load(open(XRAY_CFG))
+    hcfg = open(HY_CFG).read()
+
+    obfs_m = re.search(r"salamander:\s*\n\s*password:\s*\"?([^\s\"]+)\"?", hcfg)
+    if not obfs_m:
+        raise RuntimeError("Cannot find salamander password in hysteria config")
+    obfs_pass = obfs_m.group(1)
+
+    tls_path = ""
+    xhttp_path = ""
+    xhttp_sni = "max.ru"
+    reality_pbk = ""
+    for ib in xcfg["inbounds"]:
+        if ib.get("tag") == "msk-tls":
+            tls_path = ib["streamSettings"]["xhttpSettings"]["path"]
+        elif ib.get("tag") == "msk-xhttp":
+            xhttp_path = ib["streamSettings"]["xhttpSettings"]["path"]
+            xhttp_sni = ib["streamSettings"]["realitySettings"]["serverNames"][0]
+
+    # Derive public key from existing client file or xray x25519
+    for candidate in ("/root/vpn-clients/mac-xhttp.txt", "/root/vpn-clients/iphone-xhttp.txt"):
+        if os.path.exists(candidate):
+            u = urllib.parse.urlparse(open(candidate).read().strip())
+            q = urllib.parse.parse_qs(u.query)
+            if "pbk" in q:
+                reality_pbk = q["pbk"][0]
+                break
+
+    return {
+        "domain": env["MSK_DOMAIN"],
+        "ip": env["MSK_IP"],
+        "hy2_port": env["HY2_PORT"],
+        "tls_port": env["TLS_PORT"],
+        "xhttp_port": env["XHTTP_PORT"],
+        "obfs_pass": obfs_pass,
+        "tls_path": tls_path,
+        "xhttp_path": xhttp_path,
+        "xhttp_sni": xhttp_sni,
+        "reality_pbk": reality_pbk,
+    }
+
+
+def extract_existing_users():
+    xcfg = json.load(open(XRAY_CFG))
+    hcfg = open(HY_CFG).read()
+
+    xray_uuids = {}
+    sids = []
+    for ib in xcfg["inbounds"]:
+        if ib.get("tag") == "msk-tls":
+            for cl in ib["settings"]["clients"]:
+                if cl.get("email"):
+                    xray_uuids[cl["email"]] = cl["id"]
+        elif ib.get("tag") == "msk-xhttp":
+            sids = list(ib["streamSettings"]["realitySettings"].get("shortIds", []))
+
+    # Parse userpass block from hysteria yaml
+    hy_users = {}
+    m = re.search(r"userpass:\s*\n((?:[ \t]+[^\n]+\n?)*)", hcfg)
+    if m:
+        for line in m.group(1).splitlines():
+            lm = re.match(r"^\s+([a-zA-Z0-9_-]+):\s*\"?([^\s\"#]+)\"?", line)
+            if lm:
+                hy_users[lm.group(1)] = lm.group(2)
+
+    # Try to read existing per-user shortIds from /root/vpn-clients/<name>-xhttp.txt
+    user_sids = {}
+    for name in set(xray_uuids) & set(hy_users):
+        p = f"/root/vpn-clients/{name}-xhttp.txt"
+        if os.path.exists(p):
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(open(p).read().strip()).query)
+            if "sid" in q:
+                user_sids[name] = q["sid"][0]
+
+    out = {}
+    for idx, name in enumerate(sorted(set(xray_uuids) & set(hy_users))):
+        sid = user_sids.get(name) or (sids[idx] if idx < len(sids) else secrets.token_hex(8))
+        out[name] = {
+            "xray_uuid": xray_uuids[name],
+            "hy2_pass": hy_users[name],
+            "sid": sid,
+        }
+    return out
+
+
+def build_uris(name, urec, sp):
+    uris = []
+    # 1. Fast primary (Hysteria2 + Salamander, 1 UDP socket)
+    hy_q = urllib.parse.urlencode({
+        "obfs": "salamander",
+        "obfs-password": sp["obfs_pass"],
+        "sni": sp["domain"],
+    })
+    uris.append(
+        f"hy2://{name}:{urec['hy2_pass']}@{sp['domain']}:{sp['hy2_port']}?{hy_q}#"
+        + urllib.parse.quote("Быстрый (HY2)")
+    )
+
+    # 2. Main TCP (VLESS + XHTTP + real TLS, 1 HTTP/2 connection)
+    tls_q = urllib.parse.urlencode({
+        "encryption": "none",
+        "security": "tls",
+        "sni": sp["domain"],
+        "alpn": "h2",
+        "fp": "ios",
+        "type": "xhttp",
+        "path": sp["tls_path"],
+        "mode": "auto",
+    })
+    uris.append(
+        f"vless://{urec['xray_uuid']}@{sp['domain']}:{sp['tls_port']}?{tls_q}#"
+        + urllib.parse.quote("Основной (TLS)")
+    )
+
+    # 3. Backup TCP Reality (VLESS + XHTTP + Reality)
+    if sp["reality_pbk"] and sp["xhttp_path"]:
+        xh_q = urllib.parse.urlencode({
+            "encryption": "none",
+            "security": "reality",
+            "sni": sp["xhttp_sni"],
+            "fp": "ios",
+            "pbk": sp["reality_pbk"],
+            "sid": urec["sid"],
+            "type": "xhttp",
+            "path": sp["xhttp_path"],
+            "mode": "auto",
+        })
+        uris.append(
+            f"vless://{urec['xray_uuid']}@{sp['ip']}:{sp['xhttp_port']}?{xh_q}#"
+            + urllib.parse.quote("Резерв (XHTTP)")
+        )
+
+    return uris
+
+
+def render_html(sub_url):
+    qr_b64 = ""
+    if shutil.which("qrencode"):
+        res = run(["qrencode", "-t", "PNG", "-s", "6", "-m", "2", "-o", "-"], input_bytes=sub_url.encode())
+        qr_b64 = base64.b64encode(res.stdout).decode("ascii")
+
+    happ_url = "happ://add/" + sub_url
+    qr_block = (
+        f'<div class="qr"><img src="data:image/png;base64,{qr_b64}" alt="QR-код подписки"></div>'
+        if qr_b64
+        else ""
+    )
+    return f"""<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<title>Family VPN — Подключение</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  body {{
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: #0f1115; color: #f3f4f6; display: flex; justify-content: center; padding: 24px 16px;
+  }}
+  .card {{
+    width: 100%; max-width: 440px; background: #181c24; border: 1px solid #262c38;
+    border-radius: 20px; padding: 24px; box-sizing: border-box;
+  }}
+  h1 {{ margin: 0 0 8px; font-size: 22px; }}
+  p.sub {{ margin: 0 0 20px; color: #9ca3af; font-size: 14px; line-height: 1.45; }}
+  .step {{ margin: 16px 0; padding: 14px; background: #12151c; border-radius: 14px; border: 1px solid #222834; }}
+  .step b {{ display: block; margin-bottom: 6px; font-size: 15px; }}
+  .step p {{ margin: 0; color: #cbd5e1; font-size: 14px; line-height: 1.45; }}
+  .btn {{
+    display: block; width: 100%; box-sizing: border-box; text-align: center; text-decoration: none;
+    padding: 14px 16px; border-radius: 12px; font-weight: 600; font-size: 15px; cursor: pointer; border: 0;
+  }}
+  .btn-primary {{ background: #cca642; color: #111318; margin-top: 12px; }}
+  .btn-secondary {{ background: #262c38; color: #f3f4f6; margin-top: 10px; }}
+  .qr {{ text-align: center; margin-top: 16px; }}
+  .qr img {{ width: 200px; height: 200px; border-radius: 12px; background: #fff; padding: 8px; }}
+  .msg {{ margin-top: 8px; font-size: 13px; color: #86efac; text-align: center; min-height: 18px; }}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Family VPN</h1>
+  <p class="sub">Личная ссылка-подписка. Никому её не пересылайте.</p>
+
+  <div class="step">
+    <b>1. Установите приложение Happ</b>
+    <p>Скачайте <b>Happ</b> в App Store (iPhone / Mac) или Google Play (Android).</p>
+  </div>
+
+  <div class="step">
+    <b>2. Добавьте подписку в Happ</b>
+    <p>Нажмите кнопку ниже — профили добавятся автоматически. Если не открылось, скопируйте ссылку и вставьте в Happ через «+» → «Из буфера обмена».</p>
+    <a class="btn btn-primary" href="{happ_url}">Открыть в Happ</a>
+    <button class="btn btn-secondary" id="copyBtn" type="button">Скопировать ссылку подписки</button>
+    <div class="msg" id="msg"></div>
+    {qr_block}
+  </div>
+
+  <div class="step">
+    <b>3. Какой профиль выбрать</b>
+    <p>По умолчанию используйте <b>«Быстрый (HY2)»</b>. Если какой-то сайт не открывается — переключитесь на <b>«Основной (TLS)»</b> или <b>«Резерв (XHTTP)»</b>.</p>
+  </div>
+</div>
+<script>
+document.getElementById('copyBtn').addEventListener('click', async function() {{
+  const url = {json.dumps(sub_url)};
+  const msg = document.getElementById('msg');
+  try {{
+    await navigator.clipboard.writeText(url);
+    msg.textContent = 'Ссылка скопирована — вставьте её в Happ';
+  }} catch (e) {{
+    prompt('Скопируйте ссылку вручную:', url);
+  }}
+}});
+</script>
+</body>
+</html>
+"""
+
+
+def write_nginx_file(path, content, gid):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.chown(tmp, 0, gid)
+    os.chmod(tmp, 0o640)
+    os.replace(tmp, path)
+
+
+def rebuild_subscriptions(db, env):
+    sp = extract_server_params(env)
+    www_gid = grp.getgrnam("www-data").gr_gid
+    os.makedirs(SUBS_DIR, mode=0o750, exist_ok=True)
+    os.makedirs(PAGES_DIR, mode=0o750, exist_ok=True)
+
+    valid_tokens = set()
+    for name, urec in sorted(db["users"].items()):
+        tok = urec["token"]
+        valid_tokens.add(tok)
+        uris = build_uris(name, urec, sp)
+        b64 = base64.b64encode(("\n".join(uris) + "\n").encode("utf-8")).decode("ascii")
+        sub_url = f"https://{sp['domain']}/s/{tok}"
+        html = render_html(sub_url)
+        write_nginx_file(os.path.join(SUBS_DIR, f"{tok}.b64"), b64 + "\n", www_gid)
+        write_nginx_file(os.path.join(PAGES_DIR, f"{tok}.html"), html, www_gid)
+
+    # Prune revoked subscription files
+    for d, ext in ((SUBS_DIR, ".b64"), (PAGES_DIR, ".html")):
+        for fn in os.listdir(d):
+            if fn.endswith(ext) and fn[:-len(ext)] not in valid_tokens:
+                os.unlink(os.path.join(d, fn))
+
+
+def apply_server_configs(db):
+    # 1. Update Xray config atomically & test before restarting
+    xcfg = json.load(open(XRAY_CFG))
+    all_sids = [u["sid"] for u in db["users"].values()]
+    for ib in xcfg["inbounds"]:
+        tag = ib.get("tag")
+        if tag == "msk-vision":
+            ib["settings"]["clients"] = [
+                {"id": u["xray_uuid"], "flow": "xtls-rprx-vision", "email": name}
+                for name, u in sorted(db["users"].items())
+            ]
+            ib["streamSettings"]["realitySettings"]["shortIds"] = all_sids
+        elif tag == "msk-xhttp":
+            ib["settings"]["clients"] = [
+                {"id": u["xray_uuid"], "email": name}
+                for name, u in sorted(db["users"].items())
+            ]
+            ib["streamSettings"]["realitySettings"]["shortIds"] = all_sids
+        elif tag == "msk-tls":
+            ib["settings"]["clients"] = [
+                {"id": u["xray_uuid"], "email": name}
+                for name, u in sorted(db["users"].items())
+            ]
+
+    xray_gid = grp.getgrnam("xray").gr_gid
+    tmp_x = "/usr/local/etc/xray/.config.tmp.json"
+    with open(tmp_x, "w") as f:
+        json.dump(xcfg, f, indent=2)
+    os.chown(tmp_x, 0, xray_gid)
+    os.chmod(tmp_x, 0o640)
+    try:
+        run(["/usr/local/bin/xray", "run", "-test", "-c", tmp_x])
+    except subprocess.CalledProcessError as e:
+        os.unlink(tmp_x)
+        raise RuntimeError(f"xray config test failed: {e.stderr.decode(errors='replace') or e.stdout.decode(errors='replace')}")
+    os.replace(tmp_x, XRAY_CFG)
+
+    # 2. Update Hysteria2 userpass block atomically
+    hcfg = open(HY_CFG).read()
+    lines = ["userpass:\n"]
+    for name, u in sorted(db["users"].items()):
+        lines.append(f'    {name}: "{u["hy2_pass"]}"\n')
+    new_block = "".join(lines)
+    new_hcfg, count = re.subn(
+        r"userpass:\s*\n(?:[ \t]+[a-zA-Z0-9_-]+:[^\n]+\n)*",
+        new_block,
+        hcfg,
+        count=1,
+    )
+    if count != 1:
+        raise RuntimeError("Failed to replace userpass block in hysteria config")
+
+    hy_gid = grp.getgrnam("hysteria").gr_gid
+    tmp_h = HY_CFG + ".tmp"
+    with open(tmp_h, "w") as f:
+        f.write(new_hcfg)
+    os.chown(tmp_h, 0, hy_gid)
+    os.chmod(tmp_h, 0o640)
+    os.replace(tmp_h, HY_CFG)
+
+    run(["systemctl", "restart", "xray", "hysteria-server"])
+
+
+def sync_existing(db):
+    existing = extract_existing_users()
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for name, rec in existing.items():
+        if name not in db["users"]:
+            db["users"][name] = {
+                "token": secrets.token_hex(32),
+                "xray_uuid": rec["xray_uuid"],
+                "hy2_pass": rec["hy2_pass"],
+                "sid": rec["sid"],
+                "created_at": now,
+            }
+        else:
+            # Keep live credentials in sync without changing token
+            db["users"][name]["xray_uuid"] = rec["xray_uuid"]
+            db["users"][name]["hy2_pass"] = rec["hy2_pass"]
+            db["users"][name]["sid"] = rec["sid"]
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__.strip())
+        sys.exit(1)
+
+    cmd = sys.argv[1]
+    env = load_env()
+    db = load_db()
+
+    if cmd == "sync":
+        sync_existing(db)
+        save_db(db)
+        rebuild_subscriptions(db, env)
+        print(f"Synced {len(db['users'])} user(s): {', '.join(sorted(db['users']))}")
+
+    elif cmd == "add":
+        if len(sys.argv) != 3:
+            print("Usage: vpn-family add <name>", file=sys.stderr)
+            sys.exit(1)
+        name = sys.argv[2].strip().lower()
+        if not re.match(r"^[a-z0-9][a-z0-9_-]{1,23}$", name):
+            print("Invalid name (use 2-24 chars: a-z, 0-9, -, _)", file=sys.stderr)
+            sys.exit(1)
+        sync_existing(db)
+        if name in db["users"]:
+            print(f"User '{name}' already exists. Use 'vpn-family show {name}'.", file=sys.stderr)
+            sys.exit(1)
+        now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        tok = secrets.token_hex(32)
+        db["users"][name] = {
+            "token": tok,
+            "xray_uuid": str(uuid.uuid4()),
+            "hy2_pass": secrets.token_hex(20),
+            "sid": secrets.token_hex(8),
+            "created_at": now,
+        }
+        apply_server_configs(db)
+        save_db(db)
+        rebuild_subscriptions(db, env)
+        url = f"https://{env['MSK_DOMAIN']}/s/{tok}"
+        print(f"Created user: {name}")
+        print(f"Subscription URL: {url}")
+        if shutil.which("qrencode"):
+            subprocess.run(["qrencode", "-t", "ANSIUTF8", url], check=False)
+
+    elif cmd == "revoke":
+        if len(sys.argv) != 3:
+            print("Usage: vpn-family revoke <name>", file=sys.stderr)
+            sys.exit(1)
+        name = sys.argv[2].strip().lower()
+        sync_existing(db)
+        if name not in db["users"]:
+            print(f"User '{name}' not found.", file=sys.stderr)
+            sys.exit(1)
+        if len(db["users"]) <= 1:
+            print("Refusing to remove the last remaining user.", file=sys.stderr)
+            sys.exit(1)
+        del db["users"][name]
+        apply_server_configs(db)
+        save_db(db)
+        rebuild_subscriptions(db, env)
+        print(f"Revoked user: {name}")
+
+    elif cmd == "list":
+        sync_existing(db)
+        save_db(db)
+        for name, u in sorted(db["users"].items()):
+            print(f"{name:16s} created={u.get('created_at', '?')}")
+
+    elif cmd == "show":
+        if len(sys.argv) != 3:
+            print("Usage: vpn-family show <name>", file=sys.stderr)
+            sys.exit(1)
+        name = sys.argv[2].strip().lower()
+        if name not in db["users"]:
+            print(f"User '{name}' not found.", file=sys.stderr)
+            sys.exit(1)
+        url = f"https://{env['MSK_DOMAIN']}/s/{db['users'][name]['token']}"
+        print(f"User: {name}")
+        print(f"Subscription URL: {url}")
+        if shutil.which("qrencode"):
+            subprocess.run(["qrencode", "-t", "ANSIUTF8", url], check=False)
+
+    else:
+        print(f"Unknown command: {cmd}", file=sys.stderr)
+        print(__doc__.strip())
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,223 @@
+{
+  "log": {
+    "access": "none",
+    "loglevel": "warning"
+  },
+  "dns": {
+    "servers": [
+      "1.1.1.1",
+      "9.9.9.9"
+    ],
+    "queryStrategy": "UseIPv4"
+  },
+  "inbounds": [
+    {
+      "tag": "vless-xhttp",
+      "listen": "${AMS3_PUBLIC_IP}",
+      "port": 443,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "${AMS3_UUID_IPHONE}",
+            "email": "iphone"
+          },
+          {
+            "id": "${AMS3_UUID_MAC}",
+            "email": "mac"
+          }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "reality",
+        "realitySettings": {
+          "show": false,
+          "dest": "www.surf.nl:443",
+          "xver": 0,
+          "serverNames": [
+            "www.surf.nl"
+          ],
+          "privateKey": "${AMS3_REALITY_PRIVATE_KEY}",
+          "shortIds": [
+            "${AMS3_SHORT_ID_IPHONE}",
+            "${AMS3_SHORT_ID_MAC}"
+          ],
+          "minClientVer": "1.8.0"
+        },
+        "xhttpSettings": {
+          "path": "${AMS3_XHTTP_PATH}",
+          "mode": "auto"
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
+        "routeOnly": true
+      }
+    },
+    {
+      "tag": "vless-vision",
+      "listen": "${AMS3_PUBLIC_IP}",
+      "port": 8443,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "${AMS3_UUID_IPHONE}",
+            "flow": "xtls-rprx-vision",
+            "email": "iphone"
+          },
+          {
+            "id": "${AMS3_UUID_MAC}",
+            "flow": "xtls-rprx-vision",
+            "email": "mac"
+          }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "show": false,
+          "dest": "www.surf.nl:443",
+          "xver": 0,
+          "serverNames": [
+            "www.surf.nl"
+          ],
+          "privateKey": "${AMS3_REALITY_PRIVATE_KEY}",
+          "shortIds": [
+            "${AMS3_SHORT_ID_IPHONE}",
+            "${AMS3_SHORT_ID_MAC}"
+          ],
+          "minClientVer": "1.8.0"
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
+        "routeOnly": true
+      }
+    },
+    {
+      "tag": "vless-xhttp-tls",
+      "listen": "${AMS3_PUBLIC_IP}",
+      "port": 2053,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "${AMS3_UUID_IPHONE}",
+            "email": "iphone"
+          },
+          {
+            "id": "${AMS3_UUID_MAC}",
+            "email": "mac"
+          },
+          {
+            "id": "${AMS3_UPSTREAM_UUID}",
+            "email": "msk-bridge"
+          }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "tls",
+        "tlsSettings": {
+          "minVersion": "1.2",
+          "rejectUnknownSni": true,
+          "alpn": [
+            "h2",
+            "http/1.1"
+          ],
+          "certificates": [
+            {
+              "certificateFile": "/usr/local/etc/xray/tls/fullchain.pem",
+              "keyFile": "/usr/local/etc/xray/tls/privkey.pem"
+            }
+          ]
+        },
+        "xhttpSettings": {
+          "path": "${AMS3_XHTTP_PATH}",
+          "mode": "auto"
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
+        "routeOnly": true
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom",
+      "streamSettings": {
+        "sockopt": {
+          "domainStrategy": "UseIPv4"
+        }
+      }
+    },
+    {
+      "tag": "block",
+      "protocol": "blackhole",
+      "settings": {}
+    }
+  ],
+  "routing": {
+    "domainStrategy": "IPOnDemand",
+    "rules": [
+      {
+        "type": "field",
+        "protocol": [
+          "bittorrent"
+        ],
+        "outboundTag": "block"
+      },
+      {
+        "type": "field",
+        "ip": [
+          "0.0.0.0/8",
+          "10.0.0.0/8",
+          "100.64.0.0/10",
+          "127.0.0.0/8",
+          "169.254.0.0/16",
+          "172.16.0.0/12",
+          "192.0.0.0/24",
+          "192.0.2.0/24",
+          "192.168.0.0/16",
+          "198.18.0.0/15",
+          "198.51.100.0/24",
+          "203.0.113.0/24",
+          "224.0.0.0/4",
+          "240.0.0.0/4",
+          "${AMS3_PUBLIC_IP}/32",
+          "::/0"
+        ],
+        "outboundTag": "block"
+      },
+      {
+        "type": "field",
+        "network": "tcp",
+        "port": "25",
+        "outboundTag": "block"
+      }
+    ]
+  }
+}

@@ -1,0 +1,17 @@
+# Secrets, client links, and local backups — NEVER commit
+.env
+.env.*
+secrets/
+clients/
+.local-backup/
+*.key
+*.pem
+*.crt
+*vpn-clients*
+
+# OS / editor noise
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
